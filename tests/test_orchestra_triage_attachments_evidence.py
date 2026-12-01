@@ -47,7 +47,8 @@ class OrchestraTriageTests(_Base):
         out=self.rt.orchestra_triage(t)
         self.assertEqual(out["primary"],"research");self.assertEqual(out["status"],"handed_off")
         ev=self.offices.list_handoffs(t)
-        self.assertEqual([(e["from_role"],e["to_role"],e["event_type"]) for e in ev],[(None,"orchestra","originated"),("orchestra","research","handoff")])
+        self.assertEqual([(e["from_role"],e["to_role"],e["event_type"]) for e in ev],[(None,"orchestra","assigned"),("orchestra","research","handoff")])
+        # schema 24 freezes the event vocabulary; origination is the assigned event whose assigner is Orchestra itself
         self.assertEqual(json.loads(ev[0]["metadata_json"])["assigned_by"],"orchestra")
         self.assertEqual(json.loads(ev[1]["metadata_json"])["handoff_count"],1)
         a=self.offices.get_assignment(t);self.assertEqual((a["owner_role"],a["assigned_by"],a["state"]),("research","orchestra","active"))
@@ -59,6 +60,7 @@ class OrchestraTriageTests(_Base):
         self.rt.orchestra_triage(t)
         ev=self.offices.list_handoffs(t)
         self.assertEqual([(e["from_role"],e["to_role"],e["event_type"]) for e in ev],[(None,"orchestra","assigned"),("orchestra","research","handoff")])
+        self.assertEqual(json.loads(ev[0]["metadata_json"])["assigned_by"],"stillpointd")
 
     def test_triage_refuses_task_owned_by_another_office_without_writing(self):
         t=self.rt.enqueue(RESEARCH_GOAL);self.offices.assign_task(t,"author",assigned_by="test",reason="owned")
@@ -69,7 +71,7 @@ class OrchestraTriageTests(_Base):
     def test_triage_retains_when_orchestra_is_primary(self):
         t=self.rt.enqueue("Plan the company week");out=self.rt.orchestra_triage(t)
         self.assertEqual((out["status"],out["primary"]),("retained","orchestra"))
-        self.assertEqual([e["event_type"] for e in self.offices.list_handoffs(t)],["originated"])
+        self.assertEqual([e["event_type"] for e in self.offices.list_handoffs(t)],["assigned"])
 
     def test_triage_does_not_execute_or_call_agents(self):
         t=self.rt.enqueue(RESEARCH_GOAL);self.rt.orchestra_triage(t)
@@ -80,12 +82,12 @@ class OrchestraTriageTests(_Base):
     def test_cli_triage_and_enqueue_orchestra_triage(self):
         rc,out=self._cli("enqueue",RESEARCH_GOAL,"--orchestra-triage");self.assertEqual(rc,0)
         self.assertEqual((out["status"],out["office"],out["primary"]),("new","research","research"))
-        self.assertEqual([e["event_type"] for e in out["office_handoffs"]],["originated","handoff"])
+        self.assertEqual([e["event_type"] for e in out["office_handoffs"]],["assigned","handoff"])
         rc,out2=self._cli("enqueue",RESEARCH_GOAL);t=out2["task_id"]
         self.assertIsNone(OfficeRuntimeCoordinator(CompanyDB(self.root/"state"/"company.sqlite")).get_assignment(t))  # opt-in only
         rc,tri=self._cli("triage",t);self.assertEqual(rc,0);self.assertEqual(tri["primary"],"research")
         rc,task=self._cli("task",t);self.assertEqual(task["office_assignment"]["owner_role"],"research")
-        self.assertEqual([e["event_type"] for e in task["office_handoffs"]],["originated","handoff"])
+        self.assertEqual([e["event_type"] for e in task["office_handoffs"]],["assigned","handoff"])
 
 class AttachmentListingTests(_Base):
     def test_task_readout_and_attachments_command_list_task_files(self):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -91,12 +92,14 @@ def main(argv=None) -> int:
     sub=parser.add_subparsers(dest="cmd",required=True)
     sub.add_parser("status")
     submit=sub.add_parser("submit");submit.add_argument("goal");submit.add_argument("--project");submit.add_argument("--file",action="append",default=[]);submit.add_argument("--max-model-calls",type=int);submit.add_argument("--max-tool-calls",type=int);submit.add_argument("--max-tokens",type=int)
-    enqueue=sub.add_parser("enqueue");enqueue.add_argument("goal");enqueue.add_argument("--project");enqueue.add_argument("--file",action="append",default=[]);enqueue.add_argument("--max-model-calls",type=int);enqueue.add_argument("--max-tool-calls",type=int);enqueue.add_argument("--max-tokens",type=int)
+    enqueue=sub.add_parser("enqueue");enqueue.add_argument("goal");enqueue.add_argument("--project");enqueue.add_argument("--file",action="append",default=[]);enqueue.add_argument("--max-model-calls",type=int);enqueue.add_argument("--max-tool-calls",type=int);enqueue.add_argument("--max-tokens",type=int);enqueue.add_argument("--evidence",action="append",default=[],help="absolute path of a data file to ingest under hash custody");enqueue.add_argument("--evidence-sha256",action="append",default=[],help="exact sha256 pin for each --evidence, in order");enqueue.add_argument("--orchestra-triage",action="store_true",help="record Orchestra as originator and hand off to the plan's primary office (no execution)")
     approve=sub.add_parser("approve");approve.add_argument("task_id");approve.add_argument("--note",default="")
     reject=sub.add_parser("reject");reject.add_argument("task_id");reject.add_argument("--note",default="")
     resume=sub.add_parser("resume");resume.add_argument("task_id");resume.add_argument("--note",default="")
     repair=sub.add_parser("repair");repair.add_argument("task_id");repair.add_argument("--note",required=True);repair.add_argument("--preserve-completed-steps",type=int,default=0)
     task=sub.add_parser("task");task.add_argument("task_id")
+    attachments=sub.add_parser("attachments");attachments.add_argument("task_id")
+    triage=sub.add_parser("triage");triage.add_argument("task_id")
     actions=sub.add_parser("actions");actions.add_argument("task_id",nargs="?")
     artifacts=sub.add_parser("artifacts");artifacts.add_argument("task_id")
     execute_action=sub.add_parser("execute-action");execute_action.add_argument("action_id")
@@ -180,7 +183,14 @@ def main(argv=None) -> int:
         elif args.cmd=="enqueue":
             budget=None
             if any(v is not None for v in (args.max_model_calls,args.max_tool_calls,args.max_tokens)):budget=BudgetLimits(max_model_calls=args.max_model_calls,max_tool_calls=args.max_tool_calls,max_total_tokens=args.max_tokens)
-            task_id=rt.enqueue(args.goal,project=args.project,files=args.file or None,budget=budget);_json({"task_id":task_id,"status":"new","queued":True})
+            if len(args.evidence)!=len(args.evidence_sha256):
+                print("each --evidence requires a matching --evidence-sha256",file=sys.stderr);return 2
+            task_id=rt.enqueue(args.goal,project=args.project,files=args.file or None,budget=budget,evidence=list(zip(args.evidence,args.evidence_sha256)) or None)
+            out={"task_id":task_id,"status":"new","queued":True}
+            if args.orchestra_triage:
+                tri=rt.orchestra_triage(task_id);offices=OfficeRuntimeCoordinator(rt.db)
+                out.update({"primary":tri["primary"],"office":tri["office"],"triage":tri["status"],"office_handoffs":offices.list_handoffs(task_id)})
+            _json(out)
         elif args.cmd=="approve":_json(rt.approve(args.task_id,args.note))
         elif args.cmd=="reject":_json(rt.reject(args.task_id,args.note))
         elif args.cmd=="resume":
@@ -191,7 +201,12 @@ def main(argv=None) -> int:
             task=rt.db.get_task(args.task_id)
             if not task:raise KeyError(args.task_id)
             task["runs"]=rt.db.list_runs(args.task_id);task["artifacts"]=rt.db.list_artifacts(args.task_id);task["actions"]=rt.db.list_action_requests(args.task_id);task["usage"]=rt.db.get_task_usage(args.task_id)
+            task["files"]=rt.db.list_task_files(args.task_id)
             offices=OfficeRuntimeCoordinator(rt.db);task["office_assignment"]=offices.get_assignment(args.task_id);task["office_handoffs"]=offices.list_handoffs(args.task_id);_json(task)
+        elif args.cmd=="attachments":
+            if not rt.db.get_task(args.task_id):raise KeyError(args.task_id)
+            _json(rt.db.list_task_files(args.task_id))
+        elif args.cmd=="triage":_json(rt.orchestra_triage(args.task_id))
         elif args.cmd=="actions":
             rows=[]
             tasks=[rt.db.get_task(args.task_id)] if args.task_id else rt.db.list_tasks(100)

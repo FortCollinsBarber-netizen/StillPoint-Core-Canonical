@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import mimetypes
+import os
+import stat
 import re
 import shutil
 import zipfile
@@ -89,3 +91,71 @@ def read_attachment(path,max_chars=200000):
         raise ValueError(f"unsupported attachment type: {p.suffix or 'no extension'}")
     truncated=len(text)>max_chars
     return {"path":str(p),"name":p.name,"sha256":digest,"text":text[:max_chars],"truncated":"true" if truncated else "false","media_type":media_type,"size_bytes":len(data)}
+
+
+# ---------- hash-pinned evidence ingest ----------
+# A caller may hand Core a data file from an explicit path outside the import
+# roots only by pinning its exact bytes (sha256). The bytes that were hashed are
+# the bytes stored under Core's state/managed_files custody. Evidence is data:
+# it is never executed, and it grants no action, approval or warrant authority.
+EVIDENCE_EXTENSIONS = frozenset({".json", ".jsonl", ".txt", ".md"})
+MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
+_SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+
+
+class EvidenceCustodyError(ValueError):
+    """Evidence was refused: unpinned, mismatched, unsafe path, type or size."""
+
+
+def read_pinned_evidence(source, expected_sha256):
+    expected = str(expected_sha256 or "").strip().lower()
+    if not _SHA256_HEX.match(expected):
+        raise EvidenceCustodyError("evidence requires an exact lowercase sha256 pin")
+    path = Path(source)
+    if not path.is_absolute():
+        raise EvidenceCustodyError("evidence path must be absolute")
+    if path.suffix.lower() not in EVIDENCE_EXTENSIONS:
+        raise EvidenceCustodyError(f"evidence type not admitted: {path.suffix or 'no extension'}")
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise EvidenceCustodyError("evidence path is not readable") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise EvidenceCustodyError("evidence must be a regular file, not a symlink")
+    if st.st_size > MAX_EVIDENCE_BYTES:
+        raise EvidenceCustodyError("evidence exceeds the size limit")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise EvidenceCustodyError("evidence path could not be opened safely") from exc
+    with os.fdopen(fd, "rb") as handle:
+        data = handle.read(MAX_EVIDENCE_BYTES + 1)
+    if len(data) > MAX_EVIDENCE_BYTES:
+        raise EvidenceCustodyError("evidence exceeds the size limit")
+    if b"\x00" in data[:8192]:
+        raise EvidenceCustodyError("binary evidence is not admitted")
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected:
+        raise EvidenceCustodyError("evidence sha256 does not match its pin")
+    return {"data": data, "name": path.name, "sha256": actual}
+
+
+def store_pinned_evidence(evidence, managed_root, task_id):
+    data = evidence["data"]
+    digest = evidence["sha256"]
+    target_dir = Path(managed_root).resolve() / task_id
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / f"{digest[:16]}_{_safe_name(evidence['name'])}"
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    except FileExistsError:
+        if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+            raise EvidenceCustodyError("managed evidence path already holds different bytes")
+    else:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+    item = read_attachment(target)
+    if item["sha256"] != digest:
+        raise EvidenceCustodyError("stored evidence does not match its pin")
+    return item | {"original_name": evidence["name"], "path": str(target), "custody": "sha256-pinned-explicit-path"}

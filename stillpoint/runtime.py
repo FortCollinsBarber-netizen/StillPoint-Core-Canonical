@@ -10,7 +10,7 @@ from .contracts.models import ActionEvidence,ActionRequest,ActionResult,Artifact
 from .providers.base import IncompleteResponseError, InProgressResponseError
 from .adapters.base import NotAuthorized, runtime_complete
 from .db import CompanyDB
-from .file_loader import import_attachment,read_attachment
+from .file_loader import import_attachment,read_attachment,read_pinned_evidence,store_pinned_evidence
 from .models import TaskOutcome,TaskStatus,WorkPlan
 from .phases import fingerprint,stage_key
 from .planner import Planner
@@ -382,13 +382,42 @@ class CompanyRuntime:
                 if self._judgment(review_text)!="PASS":
                     self.db.update_task(task_id,status="blocked",final_output=primary_output,review_output=review_text);return TaskOutcome(task_id,TaskStatus.BLOCKED,plan,primary_output,review_text)
         return self._finish(task_id,goal,plan,primary_output,review_text)
-    def enqueue(self,goal,*,project=None,files=None,budget:BudgetLimits|None=None):
+    def enqueue(self,goal,*,project=None,files=None,budget:BudgetLimits|None=None,evidence=None):
+        # Hash-pinned evidence is verified before any task exists, so a refused
+        # pin leaves no partial task behind. It is data only; no authority.
+        pinned=[read_pinned_evidence(src,sha) for src,sha in (evidence or [])]
         task_id=self.db.create_task(goal,project)
         if budget or self.default_budget:self.db.set_task_budget(task_id,budget or self.default_budget)
         for source in files or []:
             item=import_attachment(source,self.managed_files,task_id,allowed_roots=self.allowed_import_roots)
             self.db.add_task_file(task_id,item["path"],item["name"],item["sha256"],original_name=item.get("original_name") or item["name"],media_type=item.get("media_type"),size_bytes=item.get("size_bytes"))
+        for ev in pinned:
+            item=store_pinned_evidence(ev,self.managed_files,task_id)
+            self.db.add_task_file(task_id,item["path"],item["name"],item["sha256"],original_name=item["original_name"],media_type=item.get("media_type"),size_bytes=item.get("size_bytes"))
         return task_id
+    def orchestra_triage(self,task_id):
+        """Orchestra originates triage of queued work and records its delegation.
+
+        Records the Orchestra office as originator (an 'assigned' event whose assigned_by is orchestra)
+        when the task is unowned, plans it, and, when the plan's primary office is
+        another office, writes an explicit handoff event orchestra -> primary.
+        It does not execute agents or create action requests, approvals or warrants;
+        an office assignment is accountability, not external-action authority.
+        """
+        from .office_runtime import OfficeAssignmentConflict,OfficeRuntimeCoordinator
+        offices=OfficeRuntimeCoordinator(self.db)
+        if not self.db.get_task(task_id):raise KeyError(task_id)
+        a=offices.get_assignment(task_id)
+        if a is None:
+            a=offices.assign_task(task_id,"orchestra",assigned_by="orchestra",reason="Orchestra office originates triage of queued work")
+        if a.get("owner_role")!="orchestra" or a.get("state")!="active":
+            raise OfficeAssignmentConflict(f"Orchestra cannot triage task {task_id} owned by {a.get('owner_role')} state={a.get('state')}")
+        plan=self.plan_task(task_id);target=plan.primary
+        if target=="orchestra":
+            return {"task_id":task_id,"status":"retained","primary":target,"office":"orchestra","handoff_event_id":None}
+        offices.handoff_task(task_id,from_role="orchestra",to_role=target,reason=f"Orchestra plan primary={target}")
+        ev=[e for e in offices.list_handoffs(task_id) if e["event_type"]=="handoff"][-1]
+        return {"task_id":task_id,"status":"handed_off","primary":target,"office":target,"handoff_event_id":ev["event_id"]}
     def plan_task(self,task_id,note=""):
         task=self.db.get_task(task_id)
         if not task:raise KeyError(task_id)

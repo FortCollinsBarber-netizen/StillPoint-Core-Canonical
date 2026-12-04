@@ -188,6 +188,27 @@ class PersistentWorkerService:
     def run_once(self, executor: Callable[[str,LeaseHeartbeatGuard],Any], *, now_iso: str|None=None) -> dict[str,Any]|None:
         start=_parse(now_iso) if now_iso else _now(); logical_now=_iso(start) if now_iso is not None else None; lease=self.claim_next(now_iso=_iso(start))
         if not lease: return None
+        return self._run_claimed(lease, executor, start=start, logical_now=logical_now)
+
+    def run_task(self, task_id: str, executor: Callable[[str, LeaseHeartbeatGuard], Any], *,
+                 validate: Callable[[str], None]) -> dict[str, Any]:
+        """Claim the named task and validate it without scanning the Core queue."""
+        lease = self.coordinator.claim_task(
+            task_id, worker_id=self.worker_id, ttl_seconds=self.config.lease_ttl_seconds,
+        )
+        try:
+            validate(task_id)
+            self.coordinator.assert_lease(lease)
+        except Exception:
+            try:
+                self.coordinator.release_lease(lease)
+            except LeaseLost:
+                pass
+            raise
+        return self._run_claimed(lease, executor, start=_now(), logical_now=None, track_retry=False)
+
+    def _run_claimed(self, lease: WorkerLease, executor, *, start: datetime, logical_now: str | None,
+                     track_retry: bool = True):
         attempt_id='attempt-'+uuid.uuid4().hex[:20]; self._event(lease,attempt_id,'started',now_iso=_iso(start))
         guard=LeaseHeartbeatGuard(coordinator_factory=self.coordinator_factory,lease=lease,ttl_seconds=self.config.lease_ttl_seconds,interval_seconds=self.config.heartbeat_interval_seconds)
         guard.start(); outcome='succeeded'; error=''; retry_after=None
@@ -198,21 +219,25 @@ class PersistentWorkerService:
             if task.get('status')=='blocked': outcome='blocked'
             elif task.get('status')=='failed': outcome='failed'
             event_now=start if logical_now is not None else _now()
-            retry_after=self._set_retry(lease.task_id,outcome=outcome,now=event_now)
+            if track_retry:
+                retry_after=self._set_retry(lease.task_id,outcome=outcome,now=event_now)
             self._event(guard.lease,attempt_id,outcome,now_iso=_iso(event_now),retry_after=retry_after)
-            return {'task_id':lease.task_id,'attempt_id':attempt_id,'outcome':outcome,'result':result}
+            return {'task_id':lease.task_id,'attempt_id':attempt_id,'outcome':outcome,'result':result,'lease_generation':lease.generation}
         except LeaseLost as exc:
-            outcome='lease_lost'; error=str(exc); event_now=start if logical_now is not None else _now(); self._set_retry(lease.task_id,outcome=outcome,now=event_now)
+            outcome='lease_lost'; error=str(exc); event_now=start if logical_now is not None else _now()
+            if track_retry:
+                self._set_retry(lease.task_id,outcome=outcome,now=event_now)
             self._event(guard.lease,attempt_id,'lease_lost',now_iso=_iso(event_now),error=error)
             raise
         except Exception as exc:
             outcome='failed'; error=f'{type(exc).__name__}: {exc}'; event_now=start if logical_now is not None else _now()
-            retry_after=self._set_retry(lease.task_id,outcome=outcome,now=event_now,error=error)
             event_error=error
-            try:
-                self._mark_task_failed(lease.task_id,error=error,now_iso=_iso(event_now))
-            except Exception as mark_exc:
-                event_error += f"; task_status_update_failed={type(mark_exc).__name__}: {mark_exc}"
+            if track_retry:
+                retry_after=self._set_retry(lease.task_id,outcome=outcome,now=event_now,error=error)
+                try:
+                    self._mark_task_failed(lease.task_id,error=error,now_iso=_iso(event_now))
+                except Exception as mark_exc:
+                    event_error += f"; task_status_update_failed={type(mark_exc).__name__}: {mark_exc}"
             self._event(guard.lease,attempt_id,'failed',now_iso=_iso(event_now),error=event_error,retry_after=retry_after)
             raise
         finally:

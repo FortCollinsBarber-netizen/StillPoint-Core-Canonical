@@ -4,9 +4,14 @@ import argparse
 import json
 import os
 import signal
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
-from .supervisor import CompanySupervisor, SupervisorConfig, OFFICE_ROLES
+from .supervisor import (
+    CompanySupervisor, SupervisorConfig, OFFICE_ROLES,
+    TARGETED_WORKER_PREFIX, execute_targeted_research,
+)
 from .secret_custody import read_secret
 
 
@@ -43,6 +48,30 @@ def _config(*, start_offices: bool=True) -> SupervisorConfig:
     )
 
 
+def targeted_execution_status(root: Path, task_id: str) -> dict:
+    """Read durable attempt provenance without opening a write-capable Core database."""
+    path = root / "state" / "company.sqlite"
+    attempts = {}
+    if path.is_file():
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+            rows = connection.execute(
+                """SELECT attempt_id,generation,event_type,occurred_at
+                   FROM worker_task_execution_events
+                   WHERE task_id=? AND worker_id LIKE ?
+                   ORDER BY occurred_at,rowid""",
+                (task_id, TARGETED_WORKER_PREFIX + "%"),
+            )
+            for attempt_id, generation, kind, occurred_at in rows:
+                if kind == "started":
+                    attempts[attempt_id] = {
+                        "attempt_id": attempt_id, "lease_generation": generation,
+                        "started_at": occurred_at, "outcome": None,
+                    }
+                elif attempt_id in attempts:
+                    attempts[attempt_id]["outcome"] = kind
+    return {"task_id": task_id, "attempts": list(attempts.values())}
+
+
 def main(argv=None) -> int:
     parser=argparse.ArgumentParser(prog="stillpointd")
     sub=parser.add_subparsers(dest="cmd",required=False)
@@ -50,8 +79,18 @@ def main(argv=None) -> int:
     sub.add_parser("once")
     sub.add_parser("check")
     sub.add_parser("status")
+    sub.add_parser("execute-task").add_argument("task_id")
+    sub.add_parser("execute-status").add_argument("task_id")
     args=parser.parse_args(argv)
     cmd=args.cmd or "serve"
+
+    if cmd == "execute-task":
+        print(json.dumps(execute_targeted_research(_config(start_offices=False), args.task_id)))
+        return 0
+
+    if cmd == "execute-status":
+        print(json.dumps(targeted_execution_status(_root(), args.task_id)))
+        return 0
 
     if cmd=="status":
         path=_root()/"state"/"stillpointd_status.json"

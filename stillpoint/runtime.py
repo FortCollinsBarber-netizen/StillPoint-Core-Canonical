@@ -35,6 +35,7 @@ class CompanyRuntime:
         self.managed_files=root/"state"/"managed_files"
         self.allowed_import_roots=[Path(r).resolve() for r in (allowed_import_roots or [root])]
     def _budget_before_call(self,task_id,*,tool_offers=0):
+        self.db.check_worker_fence(task_id)
         budget=self.db.get_task_budget(task_id)
         if not budget:return
         usage=self.db.get_task_usage(task_id)

@@ -5,10 +5,11 @@ import json
 import re
 import sqlite3
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 
 _MIGRATION_RE = re.compile(r"^(\d{3})_.*\.sql$")
@@ -159,12 +160,39 @@ class CompanyDB:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self._closed = False
+        self._worker_fence: Callable[[str], None] | None = None
         self._migrate()
 
     def _connection(self) -> sqlite3.Connection:
         if self._closed or self.conn is None:
             raise RuntimeError("database is closed")
         return self.conn
+
+    @contextmanager
+    def worker_write_fence(self, assert_current: Callable[[str], None]):
+        """Fence scoped runtime writes on this connection's SQLite transaction."""
+        if self._worker_fence is not None:
+            raise RuntimeError("a worker fence is already installed")
+        self._worker_fence = assert_current
+        try:
+            yield
+        finally:
+            self._worker_fence = None
+
+    def check_worker_fence(self, task_id: str) -> None:
+        if self._worker_fence is not None:
+            self._worker_fence(task_id)
+
+    def _task_write_connection(self, task_id: str, *, immediate: bool = False) -> sqlite3.Connection:
+        conn = self._connection()
+        if immediate or self._worker_fence is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                self.check_worker_fence(task_id)
+            except Exception:
+                conn.rollback()
+                raise
+        return conn
 
     def _migrate(self) -> None:
         conn = self._connection()
@@ -279,7 +307,7 @@ class CompanyDB:
             raise ValueError(f"disallowed task columns: {bad}")
         fields["updated_at"] = utcnow()
         cols = ", ".join(f"{key}=?" for key in fields)
-        conn = self._connection()
+        conn = self._task_write_connection(task_id)
         conn.execute(f"UPDATE tasks SET {cols} WHERE id=?", [*fields.values(), task_id])
         conn.commit()
 
@@ -362,7 +390,7 @@ class CompanyDB:
         stage_key: str = "",
     ) -> str:
         run_id = uuid.uuid4().hex[:12]
-        conn = self._connection()
+        conn = self._task_write_connection(task_id)
         try:
             conn.execute(
                 """INSERT INTO agent_runs
@@ -388,7 +416,11 @@ class CompanyDB:
             if stage_key and "agent_runs.stage_key" in str(exc):
                 row = conn.execute("SELECT id FROM agent_runs WHERE stage_key=?", (stage_key,)).fetchone()
                 if row:
+                    if self._worker_fence is not None:
+                        conn.rollback()
                     return str(row[0])
+            if self._worker_fence is not None:
+                conn.rollback()
             raise
         conn.commit()
         return run_id
@@ -438,7 +470,7 @@ class CompanyDB:
         body_path: str | None = None,
         action_id: str | None = None,
     ) -> str:
-        conn = self._connection()
+        conn = self._task_write_connection(task_id)
         prior = conn.execute(
             "SELECT id,version FROM artifacts WHERE task_id=? AND kind=? "
             "ORDER BY version DESC,created_at DESC LIMIT 1",
@@ -1527,9 +1559,8 @@ class CompanyDB:
                 raise ValueError("tool_calls legacy alias conflicts with tool_offers")
             tool_offers = int(tool_calls)
 
-        conn = self._connection()
+        conn = self._task_write_connection(task_id, immediate=True)
         try:
-            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """INSERT OR IGNORE INTO task_usage(
                    task_id,model_calls,tool_calls,total_tokens,cost_usd,updated_at,

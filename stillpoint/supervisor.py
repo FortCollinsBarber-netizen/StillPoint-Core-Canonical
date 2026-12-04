@@ -23,9 +23,10 @@ from .db import CompanyDB
 from .providers import make_provider
 from .registry import AgentRegistry
 from .runtime import CompanyRuntime
+from .models import WorkPlan
 from .office_runtime import OfficeRuntimeCoordinator, OFFICE_ROLES
 from .triggers import TaskTriggerCoordinator
-from .workers import DurableWorkerCoordinator, WorkerNotActive
+from .workers import DurableWorkerCoordinator, LeaseLost, WorkerNotActive
 from .worker_service import PersistentWorkerService, WorkerServiceConfig
 from .capability_fabric import CapabilityBroker, capability_manifest_path
 
@@ -83,6 +84,113 @@ def _runtime(config: SupervisorConfig) -> CompanyRuntime:
         smart_routing=os.getenv("STILLPOINT_SMART_ROUTING","1")=="1",
         allowed_import_roots=[config.root],
     )
+
+
+TARGETED_WORKER_PREFIX = "targeted-research-"
+
+
+def execute_targeted_research(config: SupervisorConfig, task_id: str) -> dict[str, Any]:
+    """Advance one already-delegated local research task under Core's worker lease."""
+    if config.provider_name != "mock":
+        raise ValueError("targeted research requires the mock provider")
+    supervisor = CompanySupervisor(config)
+    try:
+        supervisor.acquire_singleton()
+        runtime = _runtime(config)
+        try:
+            return _execute_targeted_research(runtime, config, task_id)
+        finally:
+            runtime.db.close()
+    finally:
+        supervisor.close()
+
+
+def _execute_targeted_research(runtime: CompanyRuntime, config: SupervisorConfig, task_id: str):
+    db = runtime.db
+    coordinator = DurableWorkerCoordinator(db)
+    offices = OfficeRuntimeCoordinator(db)
+    worker_id = coordinator.register_worker(
+        role="research",
+        worker_id=TARGETED_WORKER_PREFIX + uuid.uuid4().hex,
+        metadata={"service": "stillpointd execute-task"},
+    )
+
+    def coordinator_factory():
+        return DurableWorkerCoordinator(CompanyDB(db.path))
+
+    service = PersistentWorkerService(
+        db=db, coordinator=coordinator, coordinator_factory=coordinator_factory,
+        config=WorkerServiceConfig(
+            role="research", lease_ttl_seconds=config.lease_ttl_seconds,
+            heartbeat_interval_seconds=config.heartbeat_interval_seconds,
+        ),
+        worker_id=worker_id,
+    )
+    original_plan = None
+
+    def validate(target):
+        nonlocal original_plan
+        task = db.get_task(target)
+        assignment = offices.get_assignment(target)
+        if task is None or task["status"] != "running" or not task["plan_json"]:
+            raise ValueError("target task must have a persisted research plan and await first execution")
+        if not assignment or assignment["state"] != "active" or assignment["owner_role"] != "research":
+            raise ValueError("target task is outside the active research office")
+        if not any(
+            row["event_type"] == "handoff" and row["from_role"] == "orchestra" and row["to_role"] == "research"
+            for row in offices.list_handoffs(target)
+        ):
+            raise ValueError("target task has no persisted Orchestra delegation")
+        plan = WorkPlan.from_dict(json.loads(task["plan_json"]))
+        if (
+            plan.primary != "research" or plan.expected_artifact != "evidence_packet"
+            or plan.approval_required or plan.restricted_actions or plan.external_action_intent != "none"
+            or plan.capabilities or plan.primary_capabilities or plan.tool_requests
+            or plan.primary_tool_requests or plan.contributors
+        ):
+            raise ValueError("target plan exceeds local research scope")
+        if (
+            task["final_output"] is not None or task["input_fingerprint"]
+            or any(row["phase"] not in {"planning", "planning_fallback"} for row in db.list_runs(target))
+            or db.list_artifacts(target) or db.list_action_requests(target)
+            or db._connection().execute(
+                "SELECT 1 FROM worker_task_execution_events WHERE task_id=? AND event_type='started' LIMIT 1",
+                (target,),
+            ).fetchone()
+        ):
+            raise ValueError("target research has a prior execution attempt; reconcile it without replay")
+        if not db.list_task_files(target):
+            raise ValueError("target research requires an admitted evidence attachment")
+        original_plan = task["plan_json"]
+
+    def execute(target, guard):
+        def fence(writing_task):
+            if writing_task != target:
+                raise LeaseLost("worker fence is scoped to one task")
+            coordinator.assert_lease(guard.lease)
+            try:
+                coordinator._require_active_worker(db._connection(), worker_id)
+            except WorkerNotActive as exc:
+                raise LeaseLost("targeted worker no longer active") from exc
+            task = db.get_task(target)
+            assignment = offices.get_assignment(target)
+            if task["plan_json"] != original_plan or not assignment or (
+                assignment["state"], assignment["owner_role"]
+            ) != ("active", "research"):
+                raise LeaseLost("target research plan or office changed")
+
+        with db.worker_write_fence(fence):
+            return runtime.resume(target)
+
+    try:
+        attempt = service.run_task(task_id, execute, validate=validate)
+        result = attempt["result"]
+        return {
+            "task_id": result.task_id, "status": result.status.value, "primary": result.plan.primary,
+            "attempt_id": attempt["attempt_id"], "lease_generation": attempt["lease_generation"],
+        }
+    finally:
+        coordinator.stop_worker(worker_id)
 
 
 class OfficeWorker(threading.Thread):

@@ -35,7 +35,7 @@ private checkout, payment, or external/civic action. See
 
 The core runtime includes deterministic and optional semantic authority assessment, structured planning, contributor handoffs, targeted review, durable SQLite state, artifact versions, managed attachments, resume/recovery, action requests/results, approval binding, idempotency, task budgets, provider provenance, frozen behavioral evaluation, and a CLI/operator surface.
 
-No production email, publishing, payment, signature, deletion, destructive, or network adapter is enabled in this release candidate. Patch 007 adds one production-capable local adapter, `bounded_outbox`, which remains disabled by default. It exports exactly one authorized generated artifact only into the outbox root bound before CEO approval.
+No production email, publishing, payment, signature, deletion, destructive, or network adapter is enabled in this release candidate. Setting an absolute `STILLPOINT_OUTBOX_ROOT` enables the local `bounded_outbox` adapter. It exports exactly one authorized generated artifact only into the outbox root bound before CEO approval.
 
 ## Install
 
@@ -72,10 +72,9 @@ python -m stillpoint.cli submit "Export this artifact to the production outbox."
 python -m stillpoint.cli approve TASK_ID
 ```
 
-Real execution remains a separate switch:
+Run the approved action with the same outbox root. To disable local exports for a session while keeping that path configured, set `STILLPOINT_ENABLE_OUTBOX=0`.
 
 ```bash
-export STILLPOINT_ENABLE_OUTBOX=1
 python -m stillpoint.cli execute-action ACTION_ID
 ```
 

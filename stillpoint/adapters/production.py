@@ -17,7 +17,15 @@ _EMAIL_RE=re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
 
 
 def _outbox_enabled() -> bool:
-    return os.getenv("STILLPOINT_ENABLE_OUTBOX","0").strip()=="1"
+    """Use the configured local destination unless explicitly disabled.
+
+    Registration does not dispatch. The runtime still requires an approved
+    action bound to the same destination, artifact and current warrant.
+    """
+    override = os.getenv("STILLPOINT_ENABLE_OUTBOX")
+    if override is not None:
+        return override.strip() == "1"
+    return bool(os.getenv("STILLPOINT_OUTBOX_ROOT", "").strip())
 
 
 def _gmail_send_enabled() -> bool:

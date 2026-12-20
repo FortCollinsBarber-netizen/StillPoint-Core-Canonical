@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from stillpoint.adapters.base import NotAuthorized
+from stillpoint.dispatch import DispatchAlreadyStarted
 from stillpoint.adapters.outbox import BoundedOutboxAdapter, OutboxBoundaryError
 from stillpoint.adapters.production import (
     build_production_registry,
@@ -96,10 +98,10 @@ class Patch007OutboxTests(unittest.TestCase):
                     rt.submit("Export this artifact to the production outbox.")
             rt.db.close()
 
-    def test_production_registry_disabled_by_default(self):
+    def test_unconfigured_registry_has_no_effects(self):
         with tempfile.TemporaryDirectory() as d:
             tmp=Path(d);rt=self.make(tmp/"runtime")
-            with patch.dict(os.environ,{"STILLPOINT_OUTBOX_ROOT":str(tmp/"out")},clear=True):
+            with patch.dict(os.environ,{},clear=True):
                 status=inspect_production_adapters()
                 self.assertTrue(status["ok"])
                 self.assertEqual(status["enabled"],[])
@@ -110,22 +112,50 @@ class Patch007OutboxTests(unittest.TestCase):
         with patch.dict(os.environ,{"STILLPOINT_ENABLE_OUTBOX":"1"},clear=True):
             self.assertFalse(inspect_production_adapters()["ok"])
 
-    def test_default_off_registry_cannot_resolve_real_outbox(self):
+    def test_explicit_disable_overrides_a_configured_approved_export(self):
         with tempfile.TemporaryDirectory() as d:
             tmp=Path(d);outbox=tmp/"out";rt=self.make(tmp/"runtime")
             _,action=self.approved_export(rt,outbox)
             req=rt._request_from_row(action)
-            with patch.dict(os.environ,{"STILLPOINT_OUTBOX_ROOT":str(outbox)},clear=True):
-                reg=build_production_registry(rt)
-                self.assertEqual(reg.resolve(req).name,"null")
+            for flag in ("0", "", "invalid"):
+                with self.subTest(flag=flag), patch.dict(os.environ, {
+                    "STILLPOINT_OUTBOX_ROOT": str(outbox), "STILLPOINT_ENABLE_OUTBOX": flag,
+                }, clear=True):
+                    self.assertEqual(build_production_registry(rt).resolve(req).name, "null")
+            self.assertFalse(outbox.exists())
             rt.db.close()
+
+    def test_configured_destination_does_not_grant_approval(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp=Path(d)
+            outbox=tmp/"out"
+            rt=self.make(tmp/"runtime")
+            self.addCleanup(rt.db.close)
+            with patch.dict(os.environ, {"STILLPOINT_OUTBOX_ROOT": str(outbox)}, clear=True):
+                status=inspect_production_adapters()
+                self.assertEqual(status["enabled"], ["bounded_outbox"])
+                self.assertEqual(status["network_adapters_enabled"], [])
+                queued=rt.submit("Export this artifact to the production outbox.")
+                self.assertEqual(queued.status.value, "waiting_approval")
+                action=rt.db.list_action_requests(queued.task_id)[0]
+                with self.assertRaises(NotAuthorized):
+                    rt.execute_action(action["id"], build_production_registry(rt))
+                self.assertFalse(outbox.exists())
+
+    def test_invalid_configured_destination_does_not_register(self):
+        with patch.dict(os.environ, {"STILLPOINT_OUTBOX_ROOT": "relative"}, clear=True):
+            status=inspect_production_adapters()
+            self.assertFalse(status["ok"])
+            self.assertNotIn("bounded_outbox", status["enabled"])
 
     def test_end_to_end_export_completes_with_receipt(self):
         with tempfile.TemporaryDirectory() as d:
             tmp=Path(d);outbox=tmp/"out";rt=self.make(tmp/"runtime")
             task_id,action=self.approved_export(rt,outbox)
-            adapter=BoundedOutboxAdapter(db=rt.db,outbox_root=outbox,enabled=True)
-            result=rt.execute_action(action["id"],ActionAdapterRegistry([adapter]))
+            with patch.dict(os.environ, {"STILLPOINT_OUTBOX_ROOT": str(outbox)}, clear=True):
+                registry=build_production_registry(rt)
+                self.assertFalse(outbox.exists())
+                result=rt.execute_action(action["id"],registry)
             self.assertEqual(result["status"],"completed")
             self.assertEqual(result["result"].adapter,"bounded_outbox")
             self.assertEqual(result["result"].evidence[0].type,"export_receipt")
@@ -143,8 +173,8 @@ class Patch007OutboxTests(unittest.TestCase):
                 receipt["artifact"]["sha256"],
             )
             self.assertEqual(rt.db.get_task(task_id)["status"],"completed")
-            with self.assertRaises(Exception):
-                rt.execute_action(action["id"],ActionAdapterRegistry([adapter]))
+            with self.assertRaises(DispatchAlreadyStarted):
+                rt.execute_action(action["id"],registry)
             rt.db.close()
 
     def test_root_change_after_approval_cannot_redirect_effect(self):

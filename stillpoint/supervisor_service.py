@@ -23,7 +23,12 @@ def _config(*, start_offices: bool=True) -> SupervisorConfig:
     provider=os.getenv("STILLPOINT_PROVIDER","mock").strip().lower()
     model=os.getenv("STILLPOINT_MODEL","").strip()
     if not model:
-        model="grok-4.6" if provider=="xai" else "default"
+        if provider=="xai":
+            model="grok-4.6"
+        elif provider=="ollama":
+            model="qwen3:8b"
+        else:
+            model="default"
     provider_api_key=None
     if provider=="xai" and (
         os.getenv("STILLPOINT_XAI_API_KEY_FD") or os.getenv("XAI_API_KEY")

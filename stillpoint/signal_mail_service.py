@@ -73,7 +73,7 @@ class SignalMailboxServiceConfig:
         ttl=_pos('STILLPOINT_SIGNAL_LEASE_TTL_SECONDS',env.get('STILLPOINT_SIGNAL_LEASE_TTL_SECONDS'),90);hb=_pos('STILLPOINT_SIGNAL_HEARTBEAT_SECONDS',env.get('STILLPOINT_SIGNAL_HEARTBEAT_SECONDS'),20)
         if hb>=ttl:raise SignalServiceConfigurationError('heartbeat must be shorter than lease ttl')
         worker=(env.get('STILLPOINT_SIGNAL_WORKER_ID') or '').strip() or f"signal-mail:{provider}:{jurisdiction}:{socket.gethostname()}:{os.getpid()}"
-        if not model:model='grok-4.6' if mp=='xai' else 'default'
+        if not model:model='grok-4.6' if mp=='xai' else ('qwen3:8b' if mp=='ollama' else 'default')
         return cls(root=root,model_provider=mp,model=model,identity=identity,credential=credential,model_api_key=model_api_key,delegation_id=delegation,trigger_id=trigger,governance_sha256=governance,facts_file=facts.resolve(strict=False),worker_id=worker,poll_interval_seconds=_pos('STILLPOINT_SIGNAL_POLL_SECONDS',env.get('STILLPOINT_SIGNAL_POLL_SECONDS'),10),lease_ttl_seconds=ttl,heartbeat_interval_seconds=hb,timeout_seconds=_pos('STILLPOINT_MAIL_TIMEOUT_SECONDS',env.get('STILLPOINT_MAIL_TIMEOUT_SECONDS'),30),allow_mock_provider=allow_mock)
 
     def redacted(self):

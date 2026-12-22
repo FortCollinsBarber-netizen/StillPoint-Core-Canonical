@@ -91,8 +91,8 @@ TARGETED_WORKER_PREFIX = "targeted-research-"
 
 def execute_targeted_research(config: SupervisorConfig, task_id: str) -> dict[str, Any]:
     """Advance one already-delegated local research task under Core's worker lease."""
-    if config.provider_name != "mock":
-        raise ValueError("targeted research requires the mock provider")
+    if config.provider_name not in {"mock", "ollama", "stub", "neutral"}:
+        raise ValueError("targeted research requires the mock provider or local ollama provider")
     supervisor = CompanySupervisor(config)
     try:
         supervisor.acquire_singleton()

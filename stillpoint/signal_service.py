@@ -122,7 +122,12 @@ class SignalServiceConfig:
         if provider == "xai" and not (env.get("XAI_API_KEY") or "").strip():
             missing.append("XAI_API_KEY")
         if not model:
-            model = "grok-4.6" if provider == "xai" else "default"
+            if provider == "xai":
+                model = "grok-4.6"
+            elif provider == "ollama":
+                model = "qwen3:8b"
+            else:
+                model = "default"
         if missing:
             raise SignalServiceConfigurationError("missing/invalid Signal service configuration: " + ", ".join(missing))
 
